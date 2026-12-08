@@ -142,7 +142,7 @@ root.innerHTML=`
    </aside>
    <section class="pq-mid">
      <div class="pq-ed">
-       <div class="pq-edbar"><span class="dots"><i></i><i></i><i></i></span><span class="fn" id="pqFile">answer.sql</span><span class="pq-kbd">Ctrl/⌘ + Enter run · Ctrl/⌘ + Shift + F format</span></div>
+       <div class="pq-edbar"><span class="dots"><i></i><i></i><i></i></span><span class="fn" id="pqFile">answer.sql</span><span class="pq-kbd">Ctrl/⌘ + Enter run · Ctrl + Space suggest · Ctrl/⌘ + Shift + F format</span></div>
        <div class="pq-edwrap"><div class="pq-gut" id="pqGut">1</div><div class="pq-area"><pre id="pqHl" aria-hidden="true"></pre><textarea id="pqEd" spellcheck="false" autocapitalize="off" autocomplete="off" aria-label="SQL answer editor" placeholder="Write your query here…"></textarea></div></div>
      </div>
      <div class="pq-res" id="pqRes"><div class="pq-out"><div class="pq-empty"><b>Ready when you are</b>Write a query and press Run — it's checked against the expected output automatically.</div></div></div>
@@ -328,6 +328,137 @@ root.addEventListener('click',e=>{
 });
 
 $('#pqDb').addEventListener('change',e=>{const k=e.target.value;if(k!==cur.db)load(QS.find(q=>q.db===k&&!done.has(q.id))||QS.find(q=>q.db===k));});
+
+/* ---------- autocomplete: columns, tables, keywords, functions ---------- */
+(function autocomplete(){
+  document.head.insertAdjacentHTML('beforeend',`<style id="pqAcCss">
+  .pq-ac{position:absolute;z-index:6;min-width:250px;max-width:380px;max-height:262px;overflow:auto;padding:5px;border-radius:12px;border:1px solid var(--border2);background:var(--panel);box-shadow:0 22px 50px -18px rgba(20,30,80,.5);font:13px var(--mono);display:none;scrollbar-width:thin}
+  .pq-ac.show{display:block;animation:pqAcIn .12s ease-out}
+  @keyframes pqAcIn{from{opacity:0;transform:translateY(-3px)}to{opacity:1;transform:none}}
+  .pq-ac-it{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:8px;cursor:pointer;color:var(--text);white-space:nowrap}
+  .pq-ac-it.on{background:rgba(18,180,218,.13)}
+  .pq-ac-it b{font-weight:700;color:var(--cyan2)}
+  .pq-ac-ic{flex:none;width:20px;height:18px;border-radius:5px;display:grid;place-items:center;font:700 10px var(--sans);color:#fff}
+  .pq-ac-ic.col{background:#0EA5C6}.pq-ac-ic.tbl{background:#7C3AED}.pq-ac-ic.kw{background:#64748B}.pq-ac-ic.fn{background:#D97706}
+  .pq-ac-d{margin-left:auto;padding-left:14px;font:500 11px var(--mono);color:var(--muted2);overflow:hidden;text-overflow:ellipsis}
+  .pq-ac-foot{padding:5px 8px 2px;font:500 10.5px var(--sans);color:var(--muted2);border-top:1px solid var(--border);margin-top:4px}
+  @media (prefers-reduced-motion:reduce){.pq-ac.show{animation:none}}
+  </style>`);
+  const area=ed.parentElement;
+  const box=document.createElement('div');box.className='pq-ac';box.id='pqAc';box.setAttribute('role','listbox');box.setAttribute('aria-label','Suggestions');
+  area.appendChild(box);
+  ed.setAttribute('aria-autocomplete','list');ed.setAttribute('aria-controls','pqAc');
+  const KWS=['SELECT','FROM','WHERE','AND','OR','NOT','IN','IS NULL','IS NOT NULL','LIKE','BETWEEN','AS','DISTINCT','GROUP BY','ORDER BY','HAVING','LIMIT','OFFSET','ASC','DESC',
+    'JOIN','INNER JOIN','LEFT JOIN','RIGHT JOIN','FULL OUTER JOIN','CROSS JOIN','ON','USING','UNION','UNION ALL','INTERSECT','EXCEPT','EXISTS','NOT EXISTS','CASE','WHEN','THEN','ELSE','END',
+    'WITH','WITH RECURSIVE','OVER','PARTITION BY','ROWS BETWEEN','UNBOUNDED PRECEDING','CURRENT ROW','UNBOUNDED FOLLOWING','WINDOW','NULLS FIRST','NULLS LAST',
+    'INSERT INTO','VALUES','UPDATE','SET','DELETE FROM','CREATE TABLE','CREATE VIEW','CREATE INDEX','CREATE TRIGGER','ALTER TABLE','ADD COLUMN','RENAME COLUMN','DROP TABLE','DROP VIEW',
+    'PRIMARY KEY','REFERENCES','NOT NULL','UNIQUE','CHECK','DEFAULT','ON CONFLICT','DO UPDATE SET','BEGIN','COMMIT','ROLLBACK','SAVEPOINT','ROLLBACK TO','INTEGER','TEXT','REAL','NULL'];
+  const FNS={COUNT:'count rows',SUM:'total',AVG:'average',MIN:'smallest',MAX:'largest',ROUND:'round(x, d)',ABS:'absolute',CEIL:'round up',FLOOR:'round down',
+    COALESCE:'first non-NULL',IFNULL:'default for NULL',NULLIF:'NULL if equal',IIF:'if / else',CAST:'CAST(x AS type)',TYPEOF:'value type',
+    UPPER:'capitals',LOWER:'lower case',LENGTH:'text length',SUBSTR:'substr(s, start, len)',INSTR:'position of text',REPLACE:'replace text',TRIM:'trim spaces',LTRIM:'trim left',RTRIM:'trim right',
+    PRINTF:'format text',GROUP_CONCAT:'join values',STRFTIME:"strftime('%Y', d)",DATE:"date(d, '+1 day')",JULIANDAY:'day number',
+    ROW_NUMBER:'1,2,3 …',RANK:'1,1,3 …',DENSE_RANK:'1,1,2 …',NTILE:'n buckets',LAG:'previous row',LEAD:'next row',FIRST_VALUE:'first in frame',LAST_VALUE:'last in frame',NTH_VALUE:'nth in frame',
+    PERCENT_RANK:'relative rank',CUME_DIST:'cumulative share'};
+  const NOT_ALIAS=new Set('where join on left right inner outer full cross natural group order limit using union intersect except having window set values as select from'.split(' '));
+  let items=[],act=0,ctx=null,open=false,busy=false;
+
+  const schema=()=>D.dbs[cur.db].schema;
+  function aliases(text){
+    const m={},S=schema(),re=/\b(?:from|join|update|into)\s+([A-Za-z_]\w*)(?:\s+(?:as\s+)?([A-Za-z_]\w*))?/gi;let r;
+    while((r=re.exec(text))){const t=Object.keys(S).find(k=>k.toLowerCase()===r[1].toLowerCase());if(!t)continue;m[t.toLowerCase()]=t;
+      if(r[2]&&!NOT_ALIAS.has(r[2].toLowerCase()))m[r[2].toLowerCase()]=t;}
+    return m;
+  }
+  function inStringOrComment(before){
+    const line=before.slice(before.lastIndexOf('\n')+1);
+    if(/--/.test(line.replace(/'[^']*'/g,'')))return true;
+    return ((line.match(/'/g)||[]).length%2)===1;
+  }
+  function build(force){
+    const pos=ed.selectionStart;if(pos!==ed.selectionEnd)return null;
+    const before=ed.value.slice(0,pos);
+    if(inStringOrComment(before))return null;
+    const S=schema(),A=aliases(ed.value);
+    const dot=before.match(/([A-Za-z_]\w*)\.(\w*)$/);
+    if(dot){
+      const t=A[dot[1].toLowerCase()];if(!t)return null;
+      const pre=dot[2].toLowerCase();
+      const list=S[t].filter(c=>c[0].toLowerCase().startsWith(pre)).map(c=>({label:c[0],kind:'col',detail:`${c[1]}${c[2]?' · '+c[2]:''}`}));
+      return list.length?{start:pos-dot[2].length,pre:dot[2],list}:null;
+    }
+    const w=before.match(/([A-Za-z_]\w*)$/);const pre=w?w[1]:'';
+    if(!pre&&!force)return null;
+    const lp=pre.toLowerCase(),used=[...new Set(Object.values(A))];
+    const seen=new Set(),list=[];
+    const add=o=>{const k=o.kind+':'+o.label.toLowerCase();if(seen.has(k)||!o.label.toLowerCase().startsWith(lp))return;if(o.label.toLowerCase()===lp&&o.kind!=='fn')return;seen.add(k);list.push(o);};
+    const colsOf=ts=>ts.forEach(t=>S[t].forEach(c=>add({label:c[0],kind:'col',detail:`${t} · ${c[1]}`})));
+    const tableSpot=/\b(from|join|into|update|table|exists|on\s+conflict)\s+$/i.test(before.slice(0,before.length-pre.length));
+    if(tableSpot){Object.keys(S).forEach(t=>add({label:t,kind:'tbl',detail:`${D.dbs[cur.db].counts&&D.dbs[cur.db].counts[t]!=null?D.dbs[cur.db].counts[t]+' rows':'table'}`}));
+      return list.length?{start:pos-pre.length,pre,list}:null;}      // after FROM / JOIN / INTO … only tables make sense
+    colsOf(used);                                                    // 1. columns of tables in the query
+    if(!used.length&&lp) colsOf(Object.keys(S));                     // 2. no FROM yet → every column
+    Object.keys(S).forEach(t=>add({label:t,kind:'tbl',detail:`${D.dbs[cur.db].counts&&D.dbs[cur.db].counts[t]!=null?D.dbs[cur.db].counts[t]+' rows':'table'}`}));
+    KWS.forEach(k=>add({label:k,kind:'kw',detail:'keyword'}));
+    Object.entries(FNS).forEach(([f,d])=>add({label:f,kind:'fn',detail:d}));
+    if(lp) colsOf(Object.keys(S).filter(t=>!used.includes(t)));      // 3. other tables' columns last
+    return list.length?{start:pos-pre.length,pre,list:list.slice(0,60)}:null;
+  }
+  const ICON={col:'C',tbl:'T',kw:'K',fn:'ƒ'};
+  function render(){
+    box.innerHTML=items.map((it,i)=>{const L=it.label,n=ctx.pre.length;
+      return `<div class="pq-ac-it${i===act?' on':''}" role="option" id="pqAc${i}" aria-selected="${i===act}" data-i="${i}"><span class="pq-ac-ic ${it.kind}">${ICON[it.kind]}</span><span><b>${esc(L.slice(0,n))}</b>${esc(L.slice(n))}</span><span class="pq-ac-d">${esc(it.detail||'')}</span></div>`;}).join('')
+      +`<div class="pq-ac-foot">↑↓ choose · Enter / Tab insert · Esc close · Ctrl+Space open</div>`;
+    ed.setAttribute('aria-activedescendant','pqAc'+act);
+    const on=box.querySelector('.on');if(on)on.scrollIntoView({block:'nearest'});
+  }
+  let cw=0;
+  function charW(){const c=document.createElement('canvas').getContext('2d');const cs=getComputedStyle(ed);c.font=`${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;return c.measureText('MMMMMMMMMM').width/10;}
+  function place(){
+    const cs=getComputedStyle(ed);cw=cw||charW();
+    const lh=parseFloat(cs.lineHeight)||22,pl=parseFloat(cs.paddingLeft),pt=parseFloat(cs.paddingTop);
+    const before=ed.value.slice(0,ctx.start),row=before.split('\n').length-1,col=before.length-before.lastIndexOf('\n')-1;
+    let x=pl+col*cw-ed.scrollLeft-8,y=pt+(row+1)*lh-ed.scrollTop+2;
+    box.style.left='0px';box.style.top='0px';
+    const bw=box.offsetWidth,bh=box.offsetHeight,aw=area.clientWidth,ah=area.clientHeight;
+    x=Math.max(4,Math.min(x,aw-bw-4));
+    if(y+bh>ah-4&&y-lh-bh-4>=0) y=y-lh-bh-4;
+    box.style.left=x+'px';box.style.top=Math.max(2,y)+'px';
+  }
+  function show(force){
+    ctx=build(force);if(!ctx){hide();return;}
+    items=ctx.list;act=0;open=true;box.classList.add('show');render();place();
+  }
+  function hide(){open=false;box.classList.remove('show');ed.removeAttribute('aria-activedescendant');}
+  function accept(i){
+    const it=items[i];if(!it)return;
+    let text=it.label,caretBack=0;
+    if(it.kind==='fn'){text+='()';caretBack=1;}
+    busy=true;
+    ed.setRangeText(text,ctx.start,ed.selectionStart,'end');
+    if(caretBack)ed.selectionStart=ed.selectionEnd=ed.selectionStart-caretBack;
+    hide();ed.dispatchEvent(new Event('input'));busy=false;ed.focus();
+  }
+  ed.addEventListener('input',e=>{
+    if(busy)return;
+    const ch=ed.value[ed.selectionStart-1]||'';
+    if(e.inputType&&e.inputType.startsWith('delete')){if(open)show(false);return;}
+    if(/[\w.]/.test(ch))show(false);else hide();
+  });
+  ed.addEventListener('keydown',e=>{
+    if((e.ctrlKey||e.metaKey)&&e.code==='Space'){e.preventDefault();e.stopImmediatePropagation();show(true);return;}
+    if(!open)return;
+    if(e.key==='ArrowDown'){e.preventDefault();e.stopImmediatePropagation();act=(act+1)%items.length;render();}
+    else if(e.key==='ArrowUp'){e.preventDefault();e.stopImmediatePropagation();act=(act-1+items.length)%items.length;render();}
+    else if((e.key==='Enter'&&!e.ctrlKey&&!e.metaKey&&!e.shiftKey)||e.key==='Tab'){e.preventDefault();e.stopImmediatePropagation();accept(act);}
+    else if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();hide();}
+    else if(e.key==='ArrowLeft'||e.key==='ArrowRight'||e.key==='Home'||e.key==='End'||e.key==='PageUp'||e.key==='PageDown')hide();
+  },true);
+  box.addEventListener('mousedown',e=>{const it=e.target.closest('.pq-ac-it');e.preventDefault();if(it)accept(+it.dataset.i);});
+  ed.addEventListener('blur',()=>setTimeout(()=>{if(document.activeElement!==ed)hide();},120));
+  ed.addEventListener('click',hide);
+  ed.addEventListener('scroll',()=>{if(open)place();});
+  addEventListener('resize',()=>{cw=0;if(open)place();});
+})();
 
 /* ---------- register the tab ---------- */
 paintProgress();setLeft(showLeft);load(cur,{});
